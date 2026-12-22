@@ -34,7 +34,9 @@ against the same database.
 
 Use Go 1.25 or newer, Docker with Linux containers, Python 3.9 or newer,
 curl and OpenSSL with `-addext`. Docker and Go must use the same CPU
-architecture. Run these commands from the root of the repository.
+architecture. On Linux, the race detector in `make tests` requires cgo
+(`CGO_ENABLED=1`) and a C compiler such as GCC or Clang on your `PATH`.
+Run these commands from the root of the repository.
 
 ```sh
 set -e
