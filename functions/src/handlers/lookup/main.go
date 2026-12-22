@@ -53,7 +53,7 @@ func (f *Function) Handler(payload []byte) ([]byte, error) {
 	}
 
 	cache, err := f.kv.Get(validatedLocalCode)
-	if err == nil && len(cache) > 0 {
+	if err == nil && fastjson.GetString(cache, "local_code") != "" {
 		return successResponse("cache", string(cache)), nil
 	}
 	if err != nil {
@@ -93,13 +93,18 @@ func (f *Function) queryAirport(localCode string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sql_query: %w", err)
 	}
-	if len(data.Data) == 0 {
+	// Tarmac encodes a nil SQL result slice as JSON null.
+	if len(data.Data) == 0 || string(data.Data) == "null" || string(data.Data) == "[]" {
 		return nil, fmt.Errorf("sql_query: airport not found")
 	}
 
 	decoded, err := decodeData(data.Data)
 	if err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
+	}
+
+	if decoded["local_code"] == "" {
+		return nil, fmt.Errorf("decode: missing airport code")
 	}
 
 	airport := airportRecord{
