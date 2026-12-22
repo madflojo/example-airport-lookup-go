@@ -1,5 +1,7 @@
 """Exercise compiled guests on a private Docker network with no host ports."""
 
+import csv
+import hashlib
 import json
 import secrets
 import shutil
@@ -17,7 +19,7 @@ TOOLS = "golang@sha256:87a41d2539e5671777734e91f467499ed5eafb1fb1f77221dff2744db
 
 
 def docker(*args, quiet=False):
-    return subprocess.check_output(["docker", *args], text=True, timeout=180,
+    return subprocess.check_output(["docker", *args], text=True, timeout=360,
                                    stderr=subprocess.PIPE if quiet else None).strip()
 
 
@@ -26,10 +28,14 @@ def check(actual, expected):
         raise RuntimeError(f"expected {expected!r}, got {actual!r}")
 
 
+REVISION = "94e1aa5ecf4c882269de48952bcabd4f00deee78"
+DIGEST = "8de02b2b84e2188775173fc6b12e6efcc0a9f0266101df4171c5a2078d452f96"
+
+
 def fixture(directory):
     # Serve the original fetch URL inside Docker without modifying the guest.
     host = "raw.githubusercontent.com"
-    web = directory / "www/davidmegginson/ourairports-data/main"
+    web = directory / "www/davidmegginson/ourairports-data" / REVISION
     web.mkdir(parents=True)
     shutil.copy(ROOT / "tests/fixtures/airports.csv", web)
     subprocess.run([
@@ -39,6 +45,7 @@ def fixture(directory):
     ], cwd=directory, check=True, stderr=subprocess.PIPE)
     config = json.loads((ROOT / "config/tarmac-monolith.json").read_text())
     service = config["services"]["airport-lookup"]
+    service["routes"] = [r for r in service["routes"] if r["type"] != "scheduled_task"]
     for name in ("fetch", "load"):
         service["functions"][name] = dict(filepath=f"/functions/data/{name}.wasm", pool_size=1)
         service["routes"].append(dict(type="function", function=name))
@@ -47,7 +54,35 @@ def fixture(directory):
     return host
 
 
-def smoke(runtime, directory, mode):
+def verify_snapshot(csv_path, sql):
+    # Compute the expected last-write-wins rows independently of the Go parser.
+    symbols = {"small_airport": "🛩️", "large_airport": "✈️", "medium_airport": "✈️",
+               "heliport": "🚁", "seaplane_base": "⚓", "balloonport": "🎈"}
+    expected = {}
+    accepted = 0
+    with csv_path.open(encoding="utf-8", newline="") as stream:
+        for count, row in enumerate(csv.DictReader(stream), 1):
+            code = row["local_code"]
+            if not code:
+                continue
+            accepted += 1
+            country = row["iso_country"]
+            flag = "".join(chr(ord(c) - ord("A") + 0x1F1E6) for c in country)
+            expected[code] = [row["name"], row["type"], symbols[row["type"]], row["continent"],
+                              country, row["iso_region"], row["municipality"], flag, "open"]
+    check((count, accepted, len(expected)), (86592, 36213, 34717))
+    rows = sql("SELECT JSON_ARRAY(local_code,name,type,type_emoji,continent,iso_country,"
+               "iso_region,municipality,emoji,status) FROM airports")
+    check(len(rows.splitlines()), len(expected))
+    for line in rows.splitlines():
+        code, *values = json.loads(line)
+        if values != expected.pop(code):
+            raise RuntimeError(f"unexpected row for {code}: {values}")
+    check(len(expected), 0)
+    print(f"{count} CSV rows, {accepted} upserts, 34717 complete database rows verified", flush=True)
+
+
+def smoke(runtime, directory, mode, snapshot):
     network = "airport-" + secrets.token_hex(8)
     with ExitStack() as cleanup:
         network_id = docker("network", "create", "--internal", network)
@@ -65,7 +100,7 @@ def smoke(runtime, directory, mode):
 
         def sql(query, quiet=False):
             return docker("exec", "-e", "MYSQL_PWD=example", mysql, "mysql", "-h127.0.0.1",
-                          "-uroot", "-Nse", query, "example", quiet=quiet)
+                          "-uroot", "--default-character-set=utf8mb4", "--raw", "-Nse", query, "example", quiet=quiet)
 
         def kv(*args):
             return docker("exec", redis, "redis-cli", *args)
@@ -93,10 +128,12 @@ def smoke(runtime, directory, mode):
             config = "/fixture.json" if name == "fixture" else f"/config/tarmac-{name}.json"
             cid = start(name, "-v", f"{runtime}:/tarmac:ro", "-v", f"{ROOT}/config:/config:ro",
                         "-v", f"{ROOT}/functions/build:/functions:ro", *extra,
+                        "-e", "APP_HTTP_CLIENT_MAX_RESPONSE_BODY_SIZE=16777216",
                         "-e", "APP_ENABLE_TLS=false", "-e", "APP_LISTEN_ADDR=0.0.0.0:8080",
                         "-e", f"APP_WASM_FUNCTION_CONFIG={config}", "-e", "APP_ENABLE_SQL=true",
-                        "-e", "APP_SQL_TYPE=mysql", "-e", "APP_SQL_DSN=root:example@tcp(mysql:3306)/example",
+                        "-e", "APP_SQL_TYPE=mysql", "-e", "APP_SQL_DSN=root:example@tcp(mysql:3306)/example?readTimeout=1s&writeTimeout=1s&timeout=1s",
                         "-e", "APP_ENABLE_KVSTORE=true", "-e", "APP_KVSTORE_TYPE=redis",
+                        "-e", "APP_REDIS_READ_TIMEOUT=1", "-e", "APP_REDIS_WRITE_TIMEOUT=1",
                         "-e", "APP_REDIS_SERVER=redis:6379", TOOLS, "/tarmac")
             try:
                 docker("exec", cid, "curl", "-fs", "--retry", "8", "--retry-delay", "1",
@@ -113,13 +150,15 @@ def smoke(runtime, directory, mode):
             app = server(mode)
 
         def post(body, path="/"):
-            return json.loads(docker("exec", app, "curl", "-fsS", "--max-time", "10",
+            return json.loads(docker("exec", app, "curl", "-fsS", "--max-time", "300",
                                      "-d", body, "localhost:8080" + path))
 
         check(sql("SELECT COUNT(*) FROM airports"), "20")
         check(kv("exists", "PHX"), "0")
         phx = '{"local_code":"PHX"}'
-        first = post(phx)
+        mixed = '{"local_code":"pHx"}'
+        first = post(mixed)
+        check(kv("exists", "pHx"), "0")
         check(first["ok"], True)
         check(first["source"], "sql")
         check(first["airport"]["local_code"], "PHX")
@@ -130,18 +169,75 @@ def smoke(runtime, directory, mode):
         check(post('{"local_code":"ZZZZ"}'), dict(ok=False, stage="sql_query",
                                                   local_code="ZZZZ", error="airport not found"))
         check(kv("exists", "ZZZZ"), "0")
+        if mode == "split":
+            # Pause only this run's dependencies. Client deadlines bound stalled reads.
+            def lookup(code):
+                return post(json.dumps({"local_code": code}))
+
+            def recover(code):
+                result = lookup(code)
+                check(result["source"], "sql")
+                check(result["airport"]["local_code"], code)
+                check(lookup(code), dict(result, source="cache"))
+
+            docker("pause", redis)
+            try:
+                check(lookup("PHX"), first)
+                check(lookup("ATL")["source"], "sql")
+            finally:
+                docker("unpause", redis)
+            check(kv("ping"), "PONG")
+            recover("ORD")
+
+            docker("pause", mysql)
+            try:
+                check(lookup("PHX"), dict(first, source="cache"))
+                failed = lookup("SEA")
+                check(failed["ok"], False)
+                check(failed["stage"], "sql_query")
+                if not failed["error"] or failed["error"] == "airport not found":
+                    raise RuntimeError(f"database outage reported as a miss: {failed}")
+                check(kv("exists", "SEA"), "0")
+            finally:
+                docker("unpause", mysql)
+            check(sql("SELECT 1"), "1")
+            recover("SEA")
+            print("Redis and MySQL outages and recovery passed", flush=True)
         if mode == "fixture":
-            size = (ROOT / "tests/fixtures/airports.csv").stat().st_size
-            check(post("", "/load"), dict(fetched_bytes=size, parsed_airports=1,
-                                          successful_upsert=1, failed_upsert=0))
-            check(post('{"local_code":"CIX1"}')["airport"]["name"], "CI Fixture Airport")
+            # A valid CSV prefix must fail before any row is written.
+            check(docker("exec", app, "curl", "-sS", "--max-time", "15", "-o", "/dev/null",
+                         "-w", "%{http_code}", "-d", "", "localhost:8080/load"), "500")
+            logs = docker("logs", app)
+            if "airport CSV does not match the pinned snapshot" not in logs:
+                raise RuntimeError("short file failed for an unexpected reason: " + logs[-1500:])
+            check(sql("SELECT COUNT(*) FROM airports"), "20")
+            target = directory / "www/davidmegginson/ourairports-data" / REVISION / "airports.csv"
+            shutil.copyfile(snapshot, target)
+            started = time.monotonic()
+            try:
+                summary = post("", "/load")
+            except subprocess.CalledProcessError:
+                print(docker("logs", "--tail", "20", app))
+                raise
+            print(summary, round(time.monotonic() - started, 2), "seconds", flush=True)
+            check(summary, dict(fetched_bytes=snapshot.stat().st_size, parsed_airports=36213,
+                                successful_upsert=36213, failed_upsert=0))
+            verify_snapshot(snapshot, sql)
+            check(kv("exists", "PHX"), "0")
+            refreshed = post(mixed)
+            check(refreshed["source"], "sql")
+            check(refreshed["airport"]["type_emoji"], "✈️")
+            check(post(phx), dict(refreshed, source="cache"))
+            check(post('{"local_code":"00A"}')["airport"]["name"], "Total RF Heliport")
         print(mode, "passed", flush=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: python3 tests/sdk_smoke.py /path/to/linux/tarmac")
+    if len(sys.argv) != 3:
+        sys.exit("usage: python3 tests/sdk_smoke.py /path/to/linux/tarmac airports.csv")
     binary = Path(sys.argv[1]).resolve(strict=True)
+    snapshot = Path(sys.argv[2]).resolve(strict=True)
+    check(hashlib.sha256(snapshot.read_bytes()).hexdigest(), DIGEST)
     with tempfile.TemporaryDirectory() as tmp:
         for topology in ("split", "monolith", "fixture"):
-            smoke(binary, Path(tmp), topology)
+            smoke(binary, Path(tmp), topology, snapshot)

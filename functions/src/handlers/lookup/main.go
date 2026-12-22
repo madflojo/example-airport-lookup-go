@@ -53,7 +53,7 @@ func (f *Function) Handler(payload []byte) ([]byte, error) {
 	}
 
 	cache, err := f.kv.Get(validatedLocalCode)
-	if err == nil && fastjson.GetString(cache, "local_code") != "" {
+	if err == nil && fastjson.GetString(cache, "local_code") == validatedLocalCode {
 		return successResponse("cache", string(cache)), nil
 	}
 	if err != nil {
@@ -238,7 +238,8 @@ func validateLocalCode(localCode string) (string, error) {
 		return "", fmt.Errorf("local_code must match [A-Za-z0-9] and be 1-8 characters")
 	}
 
-	return localCode, nil
+	// Redis keys must match the uppercase codes written by seed and load.
+	return strings.ToUpper(localCode), nil
 }
 
 // decodeData decodes the data from the database and returns a map of the fields
